@@ -1,0 +1,14 @@
+{
+  "name": "blackspot",
+  "private": true,
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace frontend",
+    "dev:backend": "npm run dev --workspace backend",
+    "dev:frontend": "npm start --workspace frontend",
+    "seed": "npm run seed --workspace backend"
+  }
+}
