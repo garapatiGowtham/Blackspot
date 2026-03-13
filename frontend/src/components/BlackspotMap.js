@@ -130,6 +130,74 @@ const BlackspotMap = ({
       const bearings = {};
       let successCount = 0;
       let failCount = 0;
+
+      const fetchBearingForBlackspot = async (blackspot) => {
+        try {
+          const lat = blackspot.center.coordinates[1];
+          const lon = blackspot.center.coordinates[0];
+
+          // Try multiple search radii in case road is farther away
+          const radii = [50, 100, 200];
+          let roadData = null;
+
+          for (const radius of radii) {
+            try {
+              // Query Overpass API for nearest road - search for all highway types
+              const query = `[out:json][timeout:10];(way(around:${radius},${lat},${lon})[highway];);out geom 1;`;
+              const response = await fetch(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' }
+              });
+
+              if (response.ok) {
+                const data = await response.json();
+                if (data.elements && data.elements.length > 0 && data.elements[0].geometry) {
+                  roadData = data.elements[0];
+                  break;
+                }
+              }
+            } catch (err) {
+              console.error(`Error with radius ${radius}:`, err);
+            }
+          }
+
+          if (roadData && roadData.geometry && roadData.geometry.length >= 2) {
+            let minDist = Infinity;
+            let bestBearing = null;
+
+            for (let i = 0; i < roadData.geometry.length - 1; i++) {
+              const p1 = roadData.geometry[i];
+              const p2 = roadData.geometry[i + 1];
+
+              // Calculate distance from blackspot to segment midpoint
+              const midLat = (p1.lat + p2.lat) / 2;
+              const midLon = (p1.lon + p2.lon) / 2;
+              const dist = Math.sqrt(Math.pow(lat - midLat, 2) + Math.pow(lon - midLon, 2));
+
+              if (dist < minDist) {
+                minDist = dist;
+                // Calculate bearing from p1 to p2 (direction of road)
+                const dLat = p2.lat - p1.lat;
+                const dLon = p2.lon - p1.lon;
+                bestBearing = Math.atan2(dLon, dLat);
+              }
+            }
+
+            if (bestBearing !== null) {
+              successCount += 1;
+              return { id: blackspot._id, bearing: bestBearing };
+            }
+          }
+
+          failCount += 1;
+          console.warn(`No road found for blackspot: ${blackspot.address}`);
+        } catch (error) {
+          failCount += 1;
+          console.error(`Error fetching road bearing for ${blackspot.address}:`, error);
+        }
+
+        return null;
+      };
       
       // Process blackspots in smaller batches to avoid overwhelming the API
       const batchSize = 5;
@@ -139,76 +207,9 @@ const BlackspotMap = ({
         batches.push(blackspots.slice(i, i + batchSize));
       }
       
-      for (const batch of batches) {
-        const promises = batch.map(async (blackspot) => {
-          try {
-            const lat = blackspot.center.coordinates[1];
-            const lon = blackspot.center.coordinates[0];
-            
-            // Try multiple search radii in case road is farther away
-            const radii = [50, 100, 200];
-            let roadData = null;
-            
-            for (const radius of radii) {
-              try {
-                // Query Overpass API for nearest road - search for all highway types
-                const query = `[out:json][timeout:10];(way(around:${radius},${lat},${lon})[highway];);out geom 1;`;
-                const response = await fetch(`https://overpass-api.de/api/interpreter?data=${encodeURIComponent(query)}`, {
-                  method: 'GET',
-                  headers: { 'Accept': 'application/json' }
-                });
-                
-                if (response.ok) {
-                  const data = await response.json();
-                  if (data.elements && data.elements.length > 0 && data.elements[0].geometry) {
-                    roadData = data.elements[0];
-                    break; // Found road, stop trying larger radii
-                  }
-                }
-              } catch (err) {
-                console.error(`Error with radius ${radius}:`, err);
-              }
-            }
-            
-            if (roadData && roadData.geometry && roadData.geometry.length >= 2) {
-              const road = roadData;
-              
-              // Find the closest segment to the blackspot
-              let minDist = Infinity;
-              let bestBearing = null;
-              
-              for (let i = 0; i < road.geometry.length - 1; i++) {
-                const p1 = road.geometry[i];
-                const p2 = road.geometry[i + 1];
-                
-                // Calculate distance from blackspot to segment midpoint
-                const midLat = (p1.lat + p2.lat) / 2;
-                const midLon = (p1.lon + p2.lon) / 2;
-                const dist = Math.sqrt(Math.pow(lat - midLat, 2) + Math.pow(lon - midLon, 2));
-                
-                if (dist < minDist) {
-                  minDist = dist;
-                  // Calculate bearing from p1 to p2 (direction of road)
-                  const dLat = p2.lat - p1.lat;
-                  const dLon = p2.lon - p1.lon;
-                  bestBearing = Math.atan2(dLon, dLat);
-                }
-              }
-              
-              if (bestBearing !== null) {
-                successCount++;
-                return { id: blackspot._id, bearing: bestBearing, address: blackspot.address };
-              }
-            }
-            
-            failCount++;
-            console.warn(`No road found for blackspot: ${blackspot.address}`);
-          } catch (error) {
-            failCount++;
-            console.error(`Error fetching road bearing for ${blackspot.address}:`, error);
-          }
-          return null;
-        });
+      for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
+        const batch = batches[batchIndex];
+        const promises = batch.map(fetchBearingForBlackspot);
         
         const results = await Promise.all(promises);
         results.forEach(result => {
@@ -218,7 +219,7 @@ const BlackspotMap = ({
         });
         
         // Delay between batches to respect rate limits
-        if (batches.indexOf(batch) < batches.length - 1) {
+        if (batchIndex < batches.length - 1) {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
       }
@@ -230,7 +231,7 @@ const BlackspotMap = ({
     if (blackspots.length > 0 && Object.keys(roadBearings).length === 0) {
       fetchRoadBearings();
     }
-  }, [blackspots]);
+  }, [blackspots, roadBearings]);
 
   return (
     <div className="map-container" style={{ height }}>
